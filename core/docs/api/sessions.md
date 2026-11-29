@@ -221,6 +221,8 @@ exec 的 `id` 用于诊断和关联本次同步调用。目前没有按 exec ID 
 
 可选 `session_key` 指定长期非交互 POSIX shell，同一服务器 ID 和 key 共用，其他服务器或 key 隔离；未提供时沿用单次 exec。key 最多 128 字节，不允许 NUL、回车或换行。同一会话的命令串行执行，等待队列也计入请求超时。会话空闲 30 分钟后关闭；当前命令超时、取消或 shell 中断会关闭会话，后续请求重新创建。执行 `exit` 或破坏 shell 标准流的命令也会结束会话。不能提供交互式标准输入；后台任务的延迟输出可能混入后续结果。服务最多保留 128 个带 key 的会话。
 
+创建命令通道时若确认 SSH 传输已断开，可在发送命令前重连一次。服务端明确拒绝开启通道时直接报告该错误。已启动的带 key shell 失效时，本次请求可返回 `keyed_session_lost`。下一次请求创建新的 shell，原工作目录及环境变量随旧 shell 一起丢失。
+
 取消时尝试发送 `KILL`，随后关闭本次 SSH channel，并等待执行和双流读取完成；不关闭其他会话共享的 SSH client。远端后台进程是否停止取决于服务器，不承诺杀死脱离 SSH channel 的进程。HTTP 已断开时没有结果响应可接收。
 
 命令结果与取消同时可见时，优先返回已经完成并排空输出的命令结果；尚未发布执行结果时取消生效。
@@ -237,10 +239,13 @@ exec 的 `id` 用于诊断和关联本次同步调用。目前没有按 exec ID 
 | `host_key_verification_failed` | 主机密钥未知、变更或不符合信任策略 |
 | `authentication_failed` | 缺少凭据或 SSH 认证被拒绝 |
 | `exit_status_missing` | 服务端关闭 channel 但没有报告退出结果 |
+| `keyed_session_lost` | 带 key 的 shell 已断开，下一次请求将开始新会话 |
 | `ssh_error` | 其他连接、channel 或执行协议错误 |
 | `cleanup_timeout` | 没有其他失败原因，但收尾未正常完成 |
 
 `cleanup_error` 成功收尾时省略；`cleanup_timeout` 表示执行/信号/关闭 worker 在预算内未结束，`channel_close_failed` 表示 channel 关闭失败，`channel_open_pending` 表示被取消的 channel open 尚无服务端确认。第三方 SSH 库不能撤回未确认的 open，也不能本地强制结束不回应 channel close 的协议等待。此时调用返回失败或保留取消原因，后台仍跟踪实际 worker 并持有 pool ref，直到迟到 channel 被关闭或共享 transport 退出；core shutdown 等待超限会报告错误。这些字段不表示资源已经回收，完整的极端网络回收验收仍待补齐。
+
+Core 的 `exec.finished` 诊断日志记录已到达的阶段，例如 `jump_dial`、`channel_open` 或 `shell_command`。可用时还记录 `connection_id`、`connection_reused`、`jump_target_server_id` 和 `reconnect_attempted`。
 
 `host_key_policy` 支持省略、`ask`、`fail`、`strict`、`accept-new`、`insecure-skip`；`ask` 在内部规范化为默认策略。exec 没有交互 challenge 通道，未知或变更主机密钥直接失败；客户端应先通过 SSH session challenge 建立信任并配置凭据，再执行 exec。策略文档与 `POST /v1/sessions` 一致，但本同步接口不会等待用户答复。
 

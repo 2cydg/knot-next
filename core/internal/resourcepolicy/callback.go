@@ -13,17 +13,18 @@ type Callbacks struct {
 	closed  bool
 }
 
-func (c *Callbacks) Send(fn func()) {
+func (c *Callbacks) Send(fn func()) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || len(c.queue) >= 256 {
-		return
+		return false
 	}
 	c.queue = append(c.queue, fn)
 	if !c.running {
 		c.running = true
 		go c.run()
 	}
+	return true
 }
 func (c *Callbacks) run() {
 	for {

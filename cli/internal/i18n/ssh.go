@@ -24,6 +24,7 @@ func addSSHCatalogs() {
 		"error.AUTH_CHALLENGE_EXPIRED":       {"Authentication confirmation expired; reconnect.", "认证确认已超时，请重新连接。"},
 		"error.CHALLENGE_ABORTED":            {"SSH confirmation was canceled or the connection closed.", "SSH 确认已取消或连接已关闭。"},
 		"error.agent_forwarding_unavailable": {"SSH Agent forwarding is unavailable. Start an Agent with a loaded key, then reconnect.", "SSH Agent 转发不可用。请启动 Agent 并加载密钥后重新连接。"},
+		"error.keyed_session_lost":           {"The remote shell for this session key was lost. The next call starts a new shell.", "该 session-key 的远程 shell 已断开。下一次调用会启动新的 shell。"},
 		"error.ATTACH_LOST":                  {"The SSH terminal stream disconnected.", "SSH 终端流已断开。"},
 		"error.ATTACH_FAILED":                {"Cannot attach the SSH terminal.", "无法接入 SSH 终端。"},
 		"error.CONTROL_FAILED":               {"The SSH terminal control request failed.", "SSH 终端控制请求失败。"},

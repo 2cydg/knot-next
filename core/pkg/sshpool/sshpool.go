@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -91,6 +92,15 @@ type DialOptions struct {
 	prompt func(context.Context, HostKeyPrompt) bool
 }
 
+// JumpDialError identifies a failed tunnel to the next server on an SSH route.
+type JumpDialError struct {
+	ServerID string
+	Err      error
+}
+
+func (e *JumpDialError) Error() string { return e.Err.Error() }
+func (e *JumpDialError) Unwrap() error { return e.Err }
+
 type Pool struct {
 	reservedIDs        map[string]time.Time
 	targetHook         func(string, string, []config.ForwardDefinition)
@@ -101,8 +111,10 @@ type Pool struct {
 	idGenerator        resourceid.Generator
 	sequence           uint64
 	entries            map[string]*entry
+	retiringKeys       map[string]struct{}
 	inflight           map[string]*inflightRoute
 	idleTimeout        time.Duration
+	keepAliveTimeout   time.Duration
 	closed             bool
 	ConnectCallback    func(string, *ssh.Client)
 	DisconnectCallback func(string)
@@ -147,6 +159,7 @@ type inflightRoute struct {
 	err     error
 	created bool
 	waiters int
+	parents []*entry
 	// identity is the digest the creation is authenticating with. A caller whose
 	// own identity differs must not join it.
 	identity []byte
@@ -171,12 +184,13 @@ var dialClient = dial
 func NewPool() *Pool {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Pool{
-		entries:     map[string]*entry{},
-		reservedIDs: map[string]time.Time{},
-		inflight:    map[string]*inflightRoute{},
-		idleTimeout: 30 * time.Minute,
-		ctx:         ctx,
-		cancel:      cancel,
+		entries:          map[string]*entry{},
+		reservedIDs:      map[string]time.Time{},
+		inflight:         map[string]*inflightRoute{},
+		idleTimeout:      30 * time.Minute,
+		keepAliveTimeout: 10 * time.Second,
+		ctx:              ctx,
+		cancel:           cancel,
 	}
 	p.workers.Add()
 	go func() { defer p.workers.Done(); p.cleanupLoop() }()
@@ -229,6 +243,16 @@ func (l *ClientLease) Release() {
 	})
 }
 
+// Disconnected reports whether the target or any of its jumps has stopped.
+func (l *ClientLease) Disconnected() bool {
+	select {
+	case <-l.Done:
+		return true
+	default:
+	}
+	return len(l.entries) > 1 && slices.ContainsFunc(l.entries[:len(l.entries)-1], transportEnded)
+}
+
 // AcquireClientContext returns a client with its complete route already held.
 // Unlike the legacy GetClientContext + IncRef sequence, identity replacement
 // cannot intervene between returning the client and taking its references.
@@ -277,21 +301,14 @@ func (p *Pool) getClientContext(ctx context.Context, server config.ServerProfile
 				lease.Release()
 				return nil, err
 			}
-			{
-				ent, release, held := p.retainClient(key, client)
-				if !held {
-					// Idle replacement or Clear won before acquisition. Retry rather
-					// than returning the old client or incrementing its replacement.
-					continue
-				}
-				p.mu.Lock()
-				if p.entries[key] == ent {
-					ent.parents = append([]*entry(nil), lease.entries...)
-				}
-				p.mu.Unlock()
-				lease.entries = append(lease.entries, ent)
-				lease.releases = append(lease.releases, release)
+			ent, release, held := p.retainClient(key, client)
+			if !held {
+				// Idle replacement or Clear won before acquisition. Retry rather
+				// than returning the old client or incrementing its replacement.
+				continue
 			}
+			lease.entries = append(lease.entries, ent)
+			lease.releases = append(lease.releases, release)
 			lease.Client = client
 			lease.Keys = append(lease.Keys, key)
 			lease.Created = lease.Created || created
@@ -307,16 +324,13 @@ func (p *Pool) getClientContext(ctx context.Context, server config.ServerProfile
 		return nil, ErrConnectionUnavailable
 	}
 	for i, e := range lease.entries {
-		if p.entries[lease.Keys[i]] != e {
+		if p.entries[lease.Keys[i]] != e || transportEnded(e) {
 			p.mu.Unlock()
 			lease.Release()
 			return nil, ErrConnectionUnavailable
 		}
 	}
 	target.target = true
-	if len(lease.entries) > 0 {
-		target.parents = append([]*entry(nil), lease.entries[:len(lease.entries)-1]...)
-	}
 	lease.ConnectionID = target.id
 	lease.Done = target.done
 	hook := p.targetHook
@@ -333,7 +347,7 @@ func (p *Pool) retainClient(key string, client *ssh.Client) (*entry, func(), boo
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	ent := p.entries[key]
-	if p.closed || ent == nil || ent.client != client {
+	if p.closed || ent == nil || ent.client != client || transportEnded(ent) {
 		return nil, nil, false
 	}
 	ent.refCount++
@@ -462,6 +476,9 @@ func (p *Pool) Clear() int {
 	entries := p.entries
 	count := len(entries)
 	p.reserveClosedIDsLocked(entries)
+	for key := range entries {
+		p.reserveDisconnectKeyLocked(key)
+	}
 	p.entries = map[string]*entry{}
 	p.pruneIDsLocked()
 	p.mu.Unlock()
@@ -481,6 +498,7 @@ func (p *Pool) stop() int {
 	// Observers are advisory and may reenter Shutdown. Drop queued notifications
 	// without waiting for the current observer; transport workers own cleanup.
 	p.callbacks.Close()
+	p.retiringKeys = nil
 	entries := p.entries
 	p.reserveClosedIDsLocked(entries)
 	p.entries = map[string]*entry{}
@@ -582,8 +600,12 @@ func (p *Pool) keepAliveLoopWithDone(key string, client *ssh.Client, cfg config.
 	for {
 		select {
 		case <-ticker.C:
-			if err := sendKeepAlive(client); err != nil {
-				slog.Debug("ssh keepalive request failed", "key", key, "error", err)
+			if err := p.awaitKeepAlive(client, done); err != nil {
+				if p.ctx.Err() == nil {
+					slog.Debug("ssh keepalive request failed", "key", key, "error", err)
+					p.dropEntryIfMatch(key, client, true)
+				}
+				return
 			}
 		case <-done:
 			p.dropEntryIfMatch(key, client, true)
@@ -594,9 +616,27 @@ func (p *Pool) keepAliveLoopWithDone(key string, client *ssh.Client, cfg config.
 	}
 }
 
-func sendKeepAlive(client *ssh.Client) error {
-	_, _, err := client.SendRequest("keepalive@openssh.com", false, nil)
-	return err
+func (p *Pool) awaitKeepAlive(client *ssh.Client, done <-chan struct{}) error {
+	reply := make(chan error, 1)
+	p.workers.Add()
+	go func() {
+		defer p.workers.Done()
+		// A refusal also proves that the peer received the liveness request.
+		_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+		reply <- err
+	}()
+	timer := time.NewTimer(p.keepAliveTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-reply:
+		return err
+	case <-done:
+		return net.ErrClosed
+	case <-p.ctx.Done():
+		return p.ctx.Err()
+	case <-timer.C:
+		return context.DeadlineExceeded
+	}
 }
 
 func (p *Pool) cleanupIdle() {
@@ -606,6 +646,7 @@ func (p *Pool) cleanupIdle() {
 	for key, ent := range p.entries {
 		if ent.refCount == 0 && now.Sub(ent.lastAccess) > p.idleTimeout {
 			p.reserveClosedIDsLocked(map[string]*entry{key: ent})
+			p.reserveDisconnectKeyLocked(key)
 			delete(p.entries, key)
 			stale[key] = ent
 		}
@@ -623,6 +664,9 @@ func (p *Pool) dropEntryIfMatch(key string, client *ssh.Client, notify bool) boo
 		return false
 	}
 	p.reserveClosedIDsLocked(map[string]*entry{key: ent})
+	if notify {
+		p.reserveDisconnectKeyLocked(key)
+	}
 	delete(p.entries, key)
 	p.pruneIDsLocked()
 	p.mu.Unlock()
@@ -651,12 +695,31 @@ func (p *Pool) notifyConnect(key string, client *ssh.Client) {
 	p.callbacks.Send(func() { callback(key, client) })
 }
 
-func (p *Pool) notifyDisconnect(key string) {
+func (p *Pool) reserveDisconnectKeyLocked(key string) {
 	if p.DisconnectCallback == nil {
 		return
 	}
+	if p.retiringKeys == nil {
+		p.retiringKeys = make(map[string]struct{})
+	}
+	p.retiringKeys[key] = struct{}{}
+}
+
+func (p *Pool) notifyDisconnect(key string) {
 	callback := p.DisconnectCallback
-	p.callbacks.Send(func() { callback(key) })
+	if callback == nil {
+		return
+	}
+	// The notification addresses owners by pool key. Keep that key unavailable
+	// to a replacement until the old owners have been notified.
+	unreserve := func() {
+		p.mu.Lock()
+		delete(p.retiringKeys, key)
+		p.mu.Unlock()
+	}
+	if !p.callbacks.Send(func() { defer unreserve(); callback(key) }) {
+		unreserve()
+	}
 }
 
 func (p *Pool) IsAlive(key string, client *ssh.Client) bool {
@@ -672,6 +735,7 @@ func (p *Pool) IsAlive(key string, client *ssh.Client) bool {
 // attempt, so callers must use the returned key for any later reference
 // bookkeeping.
 func (p *Pool) getRouteClient(ctx context.Context, route routeStep, cfg config.RuntimeConfig, jump *ssh.Client, confirm func(HostKeyPrompt) bool, opts DialOptions, prefix []*entry) (*ssh.Client, string, bool, error) {
+	route.parents = prefix
 	identityProfile := route.server
 	if route.via != nil {
 		identityProfile.JumpHostIDs = route.via
@@ -681,11 +745,11 @@ func (p *Pool) getRouteClient(ctx context.Context, route routeStep, cfg config.R
 	// An interactive attempt owns its own creation: its host key prompt belongs
 	// to this caller, so it must never be merged with another session's attempt.
 	if confirm != nil || opts.prompt != nil {
-		key, _, err := p.resolveKey(route.key, identity)
+		key, _, err := p.resolveKey(route.key, identity, prefix)
 		if err != nil {
 			return nil, route.key, false, err
 		}
-		if client := p.reusableClient(key, identity); client != nil {
+		if client := p.reusableClient(key, identity, prefix); client != nil {
 			return client, key, false, nil
 		}
 		// The attempt ends with the pool as well as with its caller. CloseAll
@@ -750,7 +814,7 @@ func (p *Pool) getRouteClient(ctx context.Context, route routeStep, cfg config.R
 			p.mu.Unlock()
 			return nil, route.key, false, errors.New("ssh pool is closed")
 		}
-		key, client, inflight := p.resolveLocked(route.key, identity)
+		key, client, inflight := p.resolveLocked(route.key, identity, prefix)
 		if client != nil {
 			ent := p.entries[key]
 			ent.lastAccess = time.Now()
@@ -764,6 +828,7 @@ func (p *Pool) getRouteClient(ctx context.Context, route routeStep, cfg config.R
 				waiters:  1,
 				identity: identity,
 				cancel:   cancel,
+				parents:  prefix,
 			}
 			p.inflight[key] = inflight
 			p.workers.Add()
@@ -889,23 +954,23 @@ func (p *Pool) leaveInflight(key string, inflight *inflightRoute) {
 
 // resolveKey returns the pool key an attempt with this identity may be published
 // under, without consulting the in-flight registry.
-func (p *Pool) resolveKey(base string, identity []byte) (string, bool, error) {
+func (p *Pool) resolveKey(base string, identity []byte, parents []*entry) (string, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
 		return base, false, errors.New("ssh pool is closed")
 	}
-	key, _, _ := p.resolveLocked(base, identity)
+	key, _, _ := p.resolveLocked(base, identity, parents)
 	return key, true, nil
 }
 
 // reusableClient returns the pooled client at key when it was authenticated with
 // the same material as this attempt.
-func (p *Pool) reusableClient(key string, identity []byte) *ssh.Client {
+func (p *Pool) reusableClient(key string, identity []byte, parents []*entry) *ssh.Client {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	ent := p.entries[key]
-	if ent == nil || !bytes.Equal(ent.identity, identity) {
+	if ent == nil || transportEnded(ent) || !slices.Equal(ent.parents, parents) || !bytes.Equal(ent.identity, identity) {
 		return nil
 	}
 	ent.lastAccess = time.Now()
@@ -917,14 +982,21 @@ func (p *Pool) reusableClient(key string, identity []byte) *ssh.Client {
 // different material and a session is still using it, a revision key carries the
 // new material so the live session keeps the connection it was authenticated
 // with. The caller must hold p.mu.
-func (p *Pool) resolveLocked(base string, identity []byte) (string, *ssh.Client, *inflightRoute) {
+func (p *Pool) resolveLocked(base string, identity []byte, parents []*entry) (string, *ssh.Client, *inflightRoute) {
 	for rev := 0; ; rev++ {
 		key := base
 		if rev > 0 {
 			key = fmt.Sprintf("%s|rev=%d", base, rev)
 		}
+		if _, retiring := p.retiringKeys[key]; retiring {
+			continue
+		}
 		ent := p.entries[key]
 		if ent != nil {
+			if transportEnded(ent) || !slices.Equal(ent.parents, parents) {
+				// Leave the old key to the disconnect worker and its owners.
+				continue
+			}
 			if bytes.Equal(ent.identity, identity) {
 				return key, ent.client, nil
 			}
@@ -934,11 +1006,29 @@ func (p *Pool) resolveLocked(base string, identity []byte) (string, *ssh.Client,
 			}
 		}
 		inflight := p.inflight[key]
-		if inflight != nil && !bytes.Equal(inflight.identity, identity) {
+		if inflight != nil && (!bytes.Equal(inflight.identity, identity) || !slices.Equal(inflight.parents, parents)) {
 			// Being created with other material: it owns this key.
 			continue
 		}
-		return key, nil, inflight
+		if inflight != nil {
+			return key, nil, inflight
+		}
+		// A released key can leave a hole before its live replacement.
+		prefix := base + "|rev="
+		for candidate, existing := range p.entries {
+			if strings.HasPrefix(candidate, prefix) && !transportEnded(existing) &&
+				bytes.Equal(existing.identity, identity) && slices.Equal(existing.parents, parents) {
+				return candidate, existing.client, nil
+			}
+		}
+		for candidate, pending := range p.inflight {
+			if strings.HasPrefix(candidate, prefix) && bytes.Equal(pending.identity, identity) && slices.Equal(pending.parents, parents) {
+				if _, retiring := p.retiringKeys[candidate]; !retiring {
+					return candidate, nil, pending
+				}
+			}
+		}
+		return key, nil, nil
 	}
 }
 
@@ -954,16 +1044,12 @@ func (p *Pool) publish(base string, route routeStep, identity []byte, client *ss
 		return base, nil, false, errors.New("ssh pool is closed")
 	}
 	key := base
-	if ent := p.entries[key]; ent != nil && ent.refCount > 0 && !bytes.Equal(ent.identity, identity) {
+	_, retiring := p.retiringKeys[key]
+	ent := p.entries[key]
+	if retiring || (ent != nil && (transportEnded(ent) || !slices.Equal(ent.parents, route.parents) || (ent.refCount > 0 && !bytes.Equal(ent.identity, identity)))) {
 		// Defensive: a live session took the slot while this client was being
 		// built. Keep its connection and give the new material its own key.
-		for rev := 1; ; rev++ {
-			candidate := fmt.Sprintf("%s|rev=%d", base, rev)
-			if cur := p.entries[candidate]; cur == nil || bytes.Equal(cur.identity, identity) {
-				key = candidate
-				break
-			}
-		}
+		key, _, _ = p.resolveLocked(base, identity, route.parents)
 	}
 	if ent := p.entries[key]; ent != nil && bytes.Equal(ent.identity, identity) {
 		ent.lastAccess = now
@@ -1010,6 +1096,7 @@ func (p *Pool) publish(base string, route routeStep, identity []byte, client *ss
 		remoteHost: route.server.Host,
 		chainKeys:  []string{key},
 		identity:   identity,
+		parents:    slices.Clone(route.parents),
 	}
 	p.pruneIDsLocked()
 	publishedDone := p.entries[key].done
@@ -1270,7 +1357,11 @@ func dialTransport(ctx context.Context, addr string, server config.ServerProfile
 		}
 		stageCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		return dialViaJump(stageCtx, jump, addr)
+		conn, err := dialViaJump(stageCtx, jump, addr)
+		if err != nil {
+			return nil, &JumpDialError{ServerID: server.ID, Err: err}
+		}
+		return conn, nil
 	}
 	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
 	if server.ProxyID == "" {
@@ -1546,9 +1637,10 @@ func ensureFile(path string, perm os.FileMode) error {
 }
 
 type routeStep struct {
-	server config.ServerProfile
-	key    string
-	via    []string
+	server  config.ServerProfile
+	key     string
+	via     []string
+	parents []*entry
 }
 
 func routeChain(server config.ServerProfile, cfg config.RuntimeConfig) ([]routeStep, error) {

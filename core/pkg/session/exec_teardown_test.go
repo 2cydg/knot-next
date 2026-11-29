@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"knot-core/pkg/config"
+	"knot-core/pkg/sshpool"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -23,6 +24,7 @@ type execTestConn struct {
 	ch          *execTestChannel
 	openStarted chan struct{}
 	openGate    chan struct{}
+	openErr     error
 	done        chan struct{}
 	once        sync.Once
 }
@@ -38,6 +40,9 @@ func (c *execTestConn) OpenChannel(string, []byte) (ssh.Channel, <-chan *ssh.Req
 	if c.openStarted != nil {
 		close(c.openStarted)
 		<-c.openGate
+	}
+	if c.openErr != nil {
+		return nil, nil, c.openErr
 	}
 	return c.ch, c.ch.requests, nil
 }
@@ -84,6 +89,62 @@ func stalledExecClient(t *testing.T) (*ssh.Client, *execTestConn) {
 	client := ssh.NewClient(c, channels, requests)
 	t.Cleanup(func() { client.Close() })
 	return client, c
+}
+
+func TestExecReconnectsAfterTransportLossDuringChannelOpen(t *testing.T) {
+	oldClient, old := stalledExecClient(t)
+	old.openStarted, old.openGate = make(chan struct{}), make(chan struct{})
+	old.openErr = io.EOF
+	freshClient, fresh := stalledExecClient(t)
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		<-old.openStarted
+		_ = old.Close()
+		close(old.openGate)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var result Exec
+	dials := 0
+	lease, channel, err, settled := acquireExecChannel(ctx, &result, func() (*sshpool.ClientLease, error) {
+		dials++
+		if dials == 1 {
+			return &sshpool.ClientLease{Client: oldClient, ConnectionID: "old", Done: old.done}, nil
+		}
+		return &sshpool.ClientLease{Client: freshClient, ConnectionID: "fresh", Done: fresh.done, Created: true}, nil
+	})
+	awaitExec(t, released)
+	awaitExec(t, releaseExecLease(lease, settled))
+	if err != nil || channel == nil || dials != 2 || result.diagnostics.connectionID != "fresh" ||
+		!result.diagnostics.reconnectAttempted || result.diagnostics.connectionReused {
+		t.Fatalf("reconnection: dials=%d err=%v diagnostics=%+v", dials, err, result.diagnostics)
+	}
+}
+
+func TestExecDoesNotRetryChannelRejectionAndIdentifiesJumpFailure(t *testing.T) {
+	rejected := &ssh.OpenChannelError{Reason: ssh.ConnectionFailed, Message: "open failed"}
+	client, conn := stalledExecClient(t)
+	conn.openErr = rejected
+	var result Exec
+	dials := 0
+	lease, _, err, settled := acquireExecChannel(context.Background(), &result, func() (*sshpool.ClientLease, error) {
+		dials++
+		return &sshpool.ClientLease{Client: client, ConnectionID: "connected", Done: conn.done}, nil
+	})
+	awaitExec(t, releaseExecLease(lease, settled))
+	if !errors.Is(err, rejected) || dials != 1 || result.diagnostics.stage != "channel_open" ||
+		result.diagnostics.connectionID != "connected" || !result.diagnostics.connectionReused {
+		t.Fatalf("rejection: dials=%d err=%v diagnostics=%+v", dials, err, result.diagnostics)
+	}
+	result = Exec{}
+	_, _, err, _ = acquireExecChannel(context.Background(), &result, func() (*sshpool.ClientLease, error) {
+		return nil, &sshpool.JumpDialError{ServerID: "next-hop", Err: rejected}
+	})
+	if !errors.Is(err, rejected) || result.diagnostics.stage != "jump_dial" || result.diagnostics.jumpTargetID != "next-hop" {
+		t.Fatalf("jump failure: err=%v diagnostics=%+v", err, result.diagnostics)
+	}
 }
 
 func TestExecCleanupTimeoutTracksActualWorker(t *testing.T) {

@@ -27,6 +27,8 @@ type testSSHServer struct {
 	globalReqs   atomic.Int32
 	conns        sync.Map
 	closeOnReq   bool
+	noReply      bool
+	refuseReply  bool
 	connectedCh  chan struct{}
 	disconnectCh chan struct{}
 }
@@ -96,8 +98,8 @@ func (s *testSSHServer) handleConn(conn net.Conn) {
 				_ = serverConn.Close()
 				return
 			}
-			if req.WantReply {
-				_ = req.Reply(true, nil)
+			if req.WantReply && !s.noReply {
+				_ = req.Reply(!s.refuseReply, nil)
 			}
 		}
 	}()
@@ -308,6 +310,60 @@ func TestKeepaliveIntervalControlsRequests(t *testing.T) {
 	waitFor(t, time.Second, func() bool {
 		return srv.globalReqs.Load() > 0
 	})
+}
+
+func TestKeepaliveDropsSilentTransport(t *testing.T) {
+	srv := startTestSSHServer(t, false)
+	srv.noReply = true
+	defer srv.close()
+	server := testServerProfile(t, srv)
+	cfg := testRuntimeConfig(server)
+	cfg.Settings.KeepaliveInterval = "5ms"
+	pool := NewPool()
+	pool.keepAliveTimeout = 20 * time.Millisecond
+	defer pool.CloseAll()
+	installTestDial(t, srv)
+
+	lease, err := pool.AcquireClientContext(context.Background(), server, cfg, nil, DialOptions{HostKeyPolicy: HostKeyPolicyAcceptNew})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	select {
+	case <-lease.Done:
+	case <-time.After(time.Second):
+		t.Fatal("keepalive left a silent SSH transport open")
+	}
+	if srv.globalReqs.Load() == 0 || !lease.Disconnected() || pool.Count() != 0 {
+		t.Fatal("the pool did not remove the unanswered transport")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := pool.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestKeepaliveRecognizesRefusalAsReply(t *testing.T) {
+	srv := startTestSSHServer(t, false)
+	srv.refuseReply = true
+	defer srv.close()
+	server := testServerProfile(t, srv)
+	cfg := testRuntimeConfig(server)
+	cfg.Settings.KeepaliveInterval = "5ms"
+	pool := NewPool()
+	defer pool.CloseAll()
+	installTestDial(t, srv)
+
+	lease, err := pool.AcquireClientContext(context.Background(), server, cfg, nil, DialOptions{HostKeyPolicy: HostKeyPolicyAcceptNew})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	waitFor(t, time.Second, func() bool { return srv.globalReqs.Load() >= 2 })
+	if lease.Disconnected() || pool.Count() != 1 {
+		t.Fatal("a refusal to handle the keepalive disconnected a responsive peer")
+	}
 }
 
 func TestKeepaliveDisabledStillDropsOnDisconnect(t *testing.T) {

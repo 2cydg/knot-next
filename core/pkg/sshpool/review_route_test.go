@@ -2,12 +2,74 @@ package sshpool
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 	"knot-core/pkg/config"
 )
+
+func TestDisconnectedJumpRebuildsRouteAndKeepsReplacement(t *testing.T) {
+	srv := startTestSSHServer(t, false)
+	defer srv.close()
+	original := dialClient
+	defer func() { dialClient = original }()
+	dialClient = func(_ context.Context, server config.ServerProfile, _ config.RuntimeConfig, _ *ssh.Client, _ func(HostKeyPrompt) bool, _ DialOptions) (*ssh.Client, error) {
+		return srv.newClient(t, server)
+	}
+	jump := testServerProfile(t, srv)
+	target := jump
+	target.ID = "target"
+	target.JumpHostIDs = []string{jump.ID}
+	cfg := testRuntimeConfig(jump)
+	cfg.Settings.KeepaliveInterval = "0"
+	cfg.Servers[target.ID] = target
+	pool := NewPool()
+	defer pool.CloseAll()
+	notifying, finish, notified := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(finish) }) }
+	defer unblock()
+	pool.DisconnectCallback = func(string) {
+		close(notifying)
+		<-finish
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	acquire := func() *ClientLease {
+		t.Helper()
+		lease, err := pool.AcquireClientContext(ctx, target, cfg, nil, DialOptions{HostKeyPolicy: HostKeyPolicyFail})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(lease.Release)
+		return lease
+	}
+	old := acquire()
+	if !pool.dropEntryIfMatch(old.Keys[0], old.entries[0].client, true) {
+		t.Fatal("jump entry was not detached")
+	}
+	select {
+	case <-notifying:
+	case <-ctx.Done():
+		t.Fatal("missing jump disconnect notification")
+	}
+	fresh := acquire()
+	if old.Keys[0] == fresh.Keys[0] || old.ConnectionID == fresh.ConnectionID {
+		t.Fatal("reused a detached jump key or a client established through the old jump")
+	}
+	pool.callbacks.Send(func() { close(notified) })
+	unblock()
+	select {
+	case <-notified:
+	case <-ctx.Done():
+		t.Fatal("jump disconnect notification did not complete")
+	}
+	if again := acquire(); again.ConnectionID != fresh.ConnectionID || again.Created {
+		t.Fatal("acquisition did not reuse the replacement when the original key became available")
+	}
+}
 
 func TestReviewIntermediateJumpUsesNewPrefixIdentity(t *testing.T) {
 	original := dialClient

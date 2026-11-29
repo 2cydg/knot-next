@@ -30,11 +30,25 @@ type execOperation struct {
 	result Exec
 }
 
+type execDiagnostics struct {
+	stage              string
+	connectionID       string
+	jumpTargetID       string
+	connectionReused   bool
+	reconnectAttempted bool
+}
+
+func (d *execDiagnostics) recordConnection(lease *sshpool.ClientLease, reused bool) {
+	d.connectionID = lease.ConnectionID
+	d.connectionReused = reused
+}
+
 var (
-	errExecShutdown    = errors.New("exec service is shutting down")
-	execCleanupGrace   = 5 * time.Second
-	execSignalGrace    = 100 * time.Millisecond
-	execChannelTimeout = 15 * time.Second
+	errExecShutdown     = errors.New("exec service is shutting down")
+	errKeyedSessionLost = errors.New("session-key shell was lost. The next call starts a new shell")
+	execCleanupGrace    = 5 * time.Second
+	execSignalGrace     = 100 * time.Millisecond
+	execChannelTimeout  = 15 * time.Second
 )
 
 // UseContext binds exec to the process lifecycle. It must be called during
@@ -184,6 +198,19 @@ func (s *Service) ExecContext(ctx context.Context, req ExecRequest) (Exec, error
 		level = slog.LevelWarn
 	}
 	args := []any{"resource_id", id, "server_ref", req.ServerRef, "state", result.State, "reason", result.FrameworkCode, "error", result.FrameworkError, "exit_code", result.ExitCode}
+	d := result.diagnostics
+	if d.stage != "" {
+		args = append(args, "stage", d.stage)
+	}
+	if d.connectionID != "" {
+		args = append(args, "connection_id", d.connectionID, "connection_reused", d.connectionReused)
+	}
+	if d.jumpTargetID != "" {
+		args = append(args, "jump_target_server_id", d.jumpTargetID)
+	}
+	if d.reconnectAttempted {
+		args = append(args, "reconnect_attempted", true)
+	}
 	if result.FrameworkError != "" || result.ExitCode != 0 {
 		logger.Diagnostic(level, "exec.finished", args...)
 	} else {
@@ -205,6 +232,8 @@ func failedExec(result Exec, err error, cfg config.RuntimeConfig) Exec {
 	switch {
 	case errors.Is(err, errExecShutdown):
 		result.FrameworkCode = "service_shutdown"
+	case errors.Is(err, errKeyedSessionLost):
+		result.FrameworkCode = "keyed_session_lost"
 	case errors.Is(err, context.DeadlineExceeded):
 		result.FrameworkCode = "timeout"
 	case errors.Is(err, context.Canceled):
@@ -233,26 +262,78 @@ func failedExec(result Exec, err error, cfg config.RuntimeConfig) Exec {
 }
 
 func runExec(ctx context.Context, result Exec, req ExecRequest, server config.ServerProfile, cfg config.RuntimeConfig, pool *sshpool.Pool, dialOpts DialOptions, onStarted ...func()) (Exec, <-chan struct{}) {
-	lease, err := pool.AcquireClientContext(ctx, server, cfg, nil, sshpool.DialOptions{
+	opts := sshpool.DialOptions{
 		AgentSocket: dialOpts.AgentSocket, HostKeyPolicy: req.HostKeyPolicy, Timeout: dialOpts.Timeout,
+	}
+	lease, sshSession, err, settled := acquireExecChannel(ctx, &result, func() (*sshpool.ClientLease, error) {
+		return pool.AcquireClientContext(ctx, server, cfg, nil, opts)
 	})
 	if err != nil {
-		if ctx.Err() != nil {
-			err = context.Cause(ctx)
-		}
-		return failedExec(result, err, cfg), nil
-	}
-	client := lease.Client
-	sshSession, err, settled := openExecSession(ctx, client)
-	if err != nil {
 		result = failedExec(result, err, cfg)
-		select {
-		case <-settled:
-		default:
-			result.CleanupError = "channel_open_pending"
-		}
 	} else {
+		result.diagnostics.stage = "command"
 		result, settled = executeSSH(ctx, sshSession, result, cfg, onStarted...)
+	}
+	return result, releaseExecLease(lease, settled)
+}
+
+// Only an observed transport loss permits a fresh attempt before the command
+// is sent. A rejected channel on a live transport is the peer's decision.
+func acquireExecChannel(ctx context.Context, result *Exec, acquire func() (*sshpool.ClientLease, error)) (*sshpool.ClientLease, *ssh.Session, error, <-chan struct{}) {
+	for {
+		result.diagnostics.stage = "connect"
+		lease, err := acquire()
+		if err != nil {
+			var jump *sshpool.JumpDialError
+			if errors.As(err, &jump) {
+				result.diagnostics.stage = "jump_dial"
+				result.diagnostics.jumpTargetID = jump.ServerID
+			}
+			if ctx.Err() != nil {
+				err = context.Cause(ctx)
+			}
+			return nil, nil, err, nil
+		}
+		result.diagnostics.recordConnection(lease, !lease.Created)
+		result.diagnostics.stage = "channel_open"
+		var session *ssh.Session
+		var settled <-chan struct{}
+		if lease.Disconnected() {
+			err = net.ErrClosed
+		} else {
+			session, err, settled = openExecSession(ctx, lease.Client)
+		}
+		if err == nil {
+			if !lease.Disconnected() {
+				return lease, session, nil, settled
+			}
+			_ = session.Close()
+			err = net.ErrClosed
+		}
+		if settled != nil {
+			select {
+			case <-settled:
+			default:
+				result.CleanupError = "channel_open_pending"
+				return lease, nil, err, settled
+			}
+		}
+		var rejected *ssh.OpenChannelError
+		if result.diagnostics.reconnectAttempted || ctx.Err() != nil || !lease.Disconnected() || errors.As(err, &rejected) {
+			return lease, nil, err, settled
+		}
+		lease.Release()
+		result.diagnostics.reconnectAttempted = true
+	}
+}
+
+func releaseExecLease(lease *sshpool.ClientLease, settled <-chan struct{}) <-chan struct{} {
+	if lease == nil {
+		return settled
+	}
+	if settled == nil {
+		lease.Release()
+		return nil
 	}
 	// Retain the reference until every worker has really exited, even if the
 	// bounded HTTP operation already returned a cleanup error.
@@ -264,7 +345,7 @@ func runExec(ctx context.Context, result Exec, req ExecRequest, server config.Se
 	default:
 		go func() { <-settled; release() }()
 	}
-	return result, released
+	return released
 }
 
 // The SSH library cannot retract an unconfirmed channel open. One owner waits

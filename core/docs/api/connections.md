@@ -35,6 +35,8 @@ SFTP 显式传 `connection_id` 时使用该已认证身份。core 校验所属�
 
 连接、来源会话和 SFTP 传输连接独立：跨同服务器连接跟随不要求身份相同。关闭某个 SSH 会话不会关闭其他持有 lease 的 SFTP/转发。
 
+连接池默认每 20 秒发送一次 SSH keepalive。对端明确回复即可确认连接仍存活。发送失败或 10 秒内未收到回复时，连接从池中移除。可以用 `keepalive_interval` 调整间隔，设为 0 可关闭 SSH keepalive。
+
 生成器错误直接失败，注册锁内对 ID 冲突重试；最近关闭 ID 的保留窗口为 10 分钟/最多 4096 个，活跃 ID 不裁剪。ID 仅属于当前 daemon 实例，客户端重启/切换实例后重新发现并查询资源。
 
 显式 connection_id 可以选择仅作为跳板的存活条目，只须服务器匹配且完整前缀仍存活；空 ID 的最新选择仍排除这些跳板。legacy GetClientContext 也记录完整路由并触发目标快照 hook，但调用方自身不持久拥有 lease；业务资源仍应使用 AcquireClientContext/AcquireConnection。

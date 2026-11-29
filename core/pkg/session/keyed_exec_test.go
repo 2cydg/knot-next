@@ -79,3 +79,41 @@ func TestKeyedExecRealShell(t *testing.T) {
 		t.Fatalf("channels: %q", commands)
 	}
 }
+
+func TestKeyedExecReportsLostShellBeforeStartingAnother(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	srv := startSSHServer(t, sshserver.ShellBehavior{})
+	srv.SetExecBehavior(sshserver.ExecBehavior{RunLocalShell: true})
+	service, id, _ := newSSHService(t, srv)
+	t.Cleanup(service.CancelExec)
+	run := func(command string) Exec {
+		t.Helper()
+		result, err := service.Exec(ExecRequest{ServerRef: id, SessionKey: "task", Command: command,
+			HostKeyPolicy: sshpool.HostKeyPolicyInsecureSkip, TimeoutMS: 2000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	first := run("export KNOT_TEST_VALUE=old")
+	if first.State != "completed" || first.diagnostics.connectionID == "" || first.diagnostics.connectionReused {
+		t.Fatalf("first exec: %+v", first)
+	}
+	service.keyedMu.Lock()
+	lease := service.keyedExecs[id+"\x00task"].lease
+	service.keyedMu.Unlock()
+	srv.DropConnections()
+	awaitExec(t, lease.Done)
+	lost := run("printf unexpected")
+	if lost.FrameworkCode != "keyed_session_lost" || lost.Stdout != "" ||
+		lost.diagnostics.stage != "keyed_session" || lost.diagnostics.connectionID != first.diagnostics.connectionID ||
+		!lost.diagnostics.connectionReused || len(srv.ExecCommands()) != 1 {
+		t.Fatalf("lost exec: %+v", lost)
+	}
+	fresh := run(`printf %s "${KNOT_TEST_VALUE-unset}"`)
+	if fresh.State != "completed" || fresh.Stdout != "unset" || fresh.diagnostics.connectionID == first.diagnostics.connectionID {
+		t.Fatalf("fresh exec: %+v", fresh)
+	}
+}

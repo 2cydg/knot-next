@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -144,6 +145,7 @@ func (s *Service) releaseKeyed(key string, slot *keyedExec) {
 }
 
 func (s *Service) runKeyedExec(ctx context.Context, result Exec, req ExecRequest, server config.ServerProfile, cfg config.RuntimeConfig, pool *sshpool.Pool, dial DialOptions, started func()) (Exec, <-chan struct{}) {
+	result.diagnostics.stage = "keyed_session"
 	key := server.ID + "\x00" + req.SessionKey
 	slot, err := s.keyedSlot(ctx, key)
 	if err != nil {
@@ -151,6 +153,14 @@ func (s *Service) runKeyedExec(ctx context.Context, result Exec, req ExecRequest
 	}
 	opts := sshpool.DialOptions{AgentSocket: dial.AgentSocket, HostKeyPolicy: req.HostKeyPolicy, Timeout: dial.Timeout}
 	identity := sshpool.ClientIdentity(server, cfg, opts)
+	if slot.session != nil {
+		result.diagnostics.recordConnection(slot.lease, true)
+		if slot.lease.Disconnected() {
+			s.discardKeyed(key, slot)
+			slot.gate <- struct{}{}
+			return failedExec(result, errKeyedSessionLost, cfg), nil
+		}
+	}
 	if slot.session != nil && !bytes.Equal(slot.identity, identity) {
 		s.keyedMu.Lock()
 		_ = slot.session.Close()
@@ -159,20 +169,15 @@ func (s *Service) runKeyedExec(ctx context.Context, result Exec, req ExecRequest
 		s.keyedMu.Unlock()
 	}
 	if slot.session == nil {
-		lease, err := pool.AcquireClientContext(ctx, server, cfg, nil, opts)
+		lease, channel, err, settled := acquireExecChannel(ctx, &result, func() (*sshpool.ClientLease, error) {
+			return pool.AcquireClientContext(ctx, server, cfg, nil, opts)
+		})
 		if err != nil {
 			s.discardKeyed(key, slot)
 			slot.gate <- struct{}{}
-			return failedExec(result, err, cfg), nil
+			return failedExec(result, err, cfg), releaseExecLease(lease, settled)
 		}
-		channel, err, settled := openExecSession(ctx, lease.Client)
-		if err != nil {
-			s.discardKeyed(key, slot)
-			slot.gate <- struct{}{}
-			released := make(chan struct{})
-			go func() { <-settled; lease.Release(); close(released) }()
-			return failedExec(result, err, cfg), released
-		}
+		result.diagnostics.stage = "shell_start"
 		stdin, err := channel.StdinPipe()
 		var stdout, stderr io.Reader
 		if err == nil {
@@ -221,6 +226,7 @@ func (s *Service) runKeyedExec(ctx context.Context, result Exec, req ExecRequest
 		slot.stdout, slot.stderr = bufio.NewReader(stdout), bufio.NewReader(stderr)
 		s.keyedMu.Unlock()
 	}
+	result.diagnostics.stage = "shell_command"
 	started()
 	var tokenBytes [16]byte
 	if _, err := rand.Read(tokenBytes[:]); err != nil {
@@ -267,6 +273,9 @@ func (s *Service) runKeyedExec(ctx context.Context, result Exec, req ExecRequest
 	case r := <-finished:
 		result.Stdout, result.Stderr, result.Truncated = r.out, r.errout, r.truncated
 		if r.err != nil {
+			if slot.lease.Disconnected() || errors.Is(r.err, io.EOF) {
+				r.err = fmt.Errorf("%w: %w", errKeyedSessionLost, r.err)
+			}
 			s.discardKeyed(key, slot)
 			slot.gate <- struct{}{}
 			return failedExec(result, r.err, cfg), nil

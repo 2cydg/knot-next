@@ -297,6 +297,7 @@ type Exec struct {
 	Truncated      bool      `json:"truncated"`
 	StartedAt      time.Time `json:"started_at"`
 	CompletedAt    time.Time `json:"completed_at"`
+	diagnostics    execDiagnostics
 }
 
 type ControlRequest struct {
